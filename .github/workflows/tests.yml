@@ -131,7 +131,8 @@ jobs:
       browser_tag: ${{ steps.scope.outputs.browser_tag }}
       shard_matrix: ${{ steps.shards.outputs.matrix }}
       ubo: ${{ steps.ubo.outputs.pin }}
-      prebuilt_key: ${{ steps.prebuilt.outputs.key }}
+      prebuilt_key: ${{ steps.kind.outputs.key }}
+      lto: ${{ steps.kind.outputs.lto }}
       carried: ${{ steps.carry.outputs.run }}
     steps:
       - uses: actions/checkout@v4
@@ -211,6 +212,28 @@ jobs:
         # request's browser for main as main's own build would have.
         run: |
           echo "key=browser-${{ steps.versions.outputs.browser_version }}-${{ steps.versions.outputs.browser_release }}-native-$(python3 -m ci.browser_inputs --digest)" >> "$GITHUB_OUTPUT"
+
+      - name: Does main hold a full build of these sources?
+        id: full
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: camoucat-browser.tar.zst
+          key: ${{ steps.prebuilt.outputs.key }}
+          lookup-only: true
+
+      - name: Full or ThinLTO
+        id: kind
+        # A pull request builds with ThinLTO, whose link is much shorter. main
+        # builds and tests in full, so nothing is released that was only tested
+        # as a ThinLTO build.
+        run: |
+          key="${{ steps.prebuilt.outputs.key }}"
+          if [ "${{ github.event_name }}" = pull_request ] && [ "${{ steps.full.outputs.cache-hit }}" != true ]; then
+            echo "lto=thin" >> "$GITHUB_OUTPUT"; echo "key=$key-thin" >> "$GITHUB_OUTPUT"
+          else
+            echo "lto=full" >> "$GITHUB_OUTPUT"; echo "key=$key" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Does this change the browser?
         id: scope
@@ -376,6 +399,7 @@ jobs:
       # the PGO profile for BUILD_TARGET, and defaults to linux,x86_64 when it
       # is unset. multibuild.py sets the same value again before building.
       BUILD_TARGET: linux,x86_64
+      CAMOUCAT_LTO: ${{ needs.resolve.outputs.lto }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -423,11 +447,12 @@ jobs:
           path: ~/.ccache
           # Keyed on the browser version, the patch set and the PGO profile, so a
           # pull request that does not touch them starts from a fully warm cache.
-          # A release's linux x86_64 build shares it.
-          key: ccache-linux-x86_64-${{ needs.resolve.outputs.browser_version }}-${{ hashFiles('browser/patches/**', 'browser/additions/**', 'browser/assets/*.mozconfig', 'browser/scripts/data/pgo-profiles.json') }}
+          # A release's linux x86_64 build shares the full one. The two kinds of
+          # LTO compile to different objects, so each has its own.
+          key: ccache-linux-x86_64-${{ needs.resolve.outputs.lto }}-${{ needs.resolve.outputs.browser_version }}-${{ hashFiles('browser/patches/**', 'browser/additions/**', 'browser/assets/*.mozconfig', 'browser/scripts/data/pgo-profiles.json') }}
           restore-keys: |
-            ccache-linux-x86_64-${{ needs.resolve.outputs.browser_version }}-
-            ccache-linux-x86_64-
+            ccache-linux-x86_64-${{ needs.resolve.outputs.lto }}-${{ needs.resolve.outputs.browser_version }}-
+            ccache-linux-x86_64-${{ needs.resolve.outputs.lto }}-
 
       - name: Prepare the source tree
         if: steps.prebuilt.outputs.cache-hit != 'true'
@@ -593,6 +618,47 @@ jobs:
 
 
   # ---------------------------------------------------------------------------
+  warm-thin:
+    name: Warm the pull requests' ccache
+    # main builds in full, pull requests with ThinLTO, and a pull request reads
+    # only main's caches and its own. Without this each one compiles from
+    # nothing. No job waits for it, and it tests nothing.
+    needs: [resolve, static]
+    if: needs.resolve.outputs.browser_changed == 'true' && needs.resolve.outputs.lto == 'full' && (github.event_name == 'push' || github.event_name == 'schedule')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      BUILD_TARGET: linux,x86_64
+      CAMOUCAT_LTO: thin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - id: ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-linux-x86_64-thin-${{ needs.resolve.outputs.browser_version }}-${{ hashFiles('browser/patches/**', 'browser/additions/**', 'browser/assets/*.mozconfig', 'browser/scripts/data/pgo-profiles.json') }}
+          restore-keys: |
+            ccache-linux-x86_64-thin-${{ needs.resolve.outputs.browser_version }}-
+      - uses: ./.github/actions/build-host
+        if: steps.ccache.outputs.cache-hit != 'true'
+        with:
+          target: linux
+          arch: x86_64
+          python-version: ${{ env.PYTHON_VERSION }}
+      - if: steps.ccache.outputs.cache-hit != 'true'
+        env:
+          CARGO_BUILD_JOBS: "3"
+        run: |
+          ccache -M 2G && ccache -z
+          export CCACHE_DIR="$HOME/.ccache"
+          python3 -m ci.run_prepare
+          python3 -m ci.run_build
+          ccache -s
+
   preflight:
     name: Preflight (${{ matrix.target }} ${{ matrix.arch }})
     # Tier 1, beside the build. A release builds five targets no pull request
@@ -658,7 +724,7 @@ jobs:
           restore-keys: |
             ccache-preflight-${{ matrix.target }}-${{ matrix.arch }}-${{ needs.resolve.outputs.browser_version }}-
             ccache-preflight-${{ matrix.target }}-${{ matrix.arch }}-
-            ccache-${{ matrix.target }}-${{ matrix.arch }}-
+            ccache-${{ matrix.target }}-${{ matrix.arch }}-full-
 
       - name: Prepare the source tree
         if: steps.passed.outputs.cache-hit != 'true'
@@ -1034,9 +1100,7 @@ jobs:
   carry-browser:
     name: Carry the pull request's browser
     # A carried run (resolve) tests nothing the pull request run already did.
-    # A browser the pull request run built is cached for main as main's own
-    # build would have, so the next pull request restores it instead of
-    # compiling.
+    # It only ever carries a browser that was fetched: main builds its own.
     needs: resolve
     if: needs.resolve.outputs.carried != ''
     runs-on: ubuntu-24.04
@@ -1053,16 +1117,6 @@ jobs:
           name: camoucat-dist
           path: camoucat-dist.tar.zst
           retention-days: 3
-      - if: needs.resolve.outputs.browser_changed == 'true'
-        # As the build job caches it: without the fonts and uBlock Origin.
-        run: |
-          mkdir carried && zstd -d -c camoucat-dist.tar.zst | tar -C carried -xf -
-          tar -C carried --exclude=bin/fonts --exclude=bin/addons/UBO -cf - bin | zstd -3 -T0 -o camoucat-browser.tar.zst
-      - if: needs.resolve.outputs.browser_changed == 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: camoucat-browser.tar.zst
-          key: ${{ needs.resolve.outputs.prebuilt_key }}
 
   # ---------------------------------------------------------------------------
   summary:

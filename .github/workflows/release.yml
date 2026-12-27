@@ -299,10 +299,10 @@ jobs:
           path: ~/.ccache
           # The linux x86_64 one is the tests' own (tests.yml, build), so what
           # they compiled is not compiled again.
-          key: ccache-${{ matrix.target }}-${{ matrix.arch }}-${{ steps.version.outputs.version }}-${{ hashFiles('browser/patches/**', 'browser/additions/**', 'browser/assets/*.mozconfig', 'browser/scripts/data/pgo-profiles.json') }}
+          key: ccache-${{ matrix.target }}-${{ matrix.arch }}-full-${{ steps.version.outputs.version }}-${{ hashFiles('browser/patches/**', 'browser/additions/**', 'browser/assets/*.mozconfig', 'browser/scripts/data/pgo-profiles.json') }}
           restore-keys: |
-            ccache-${{ matrix.target }}-${{ matrix.arch }}-${{ steps.version.outputs.version }}-
-            ccache-${{ matrix.target }}-${{ matrix.arch }}-
+            ccache-${{ matrix.target }}-${{ matrix.arch }}-full-${{ steps.version.outputs.version }}-
+            ccache-${{ matrix.target }}-${{ matrix.arch }}-full-
 
       - name: Set up ccache
         run: |

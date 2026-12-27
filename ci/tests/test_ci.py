@@ -1942,17 +1942,34 @@ def test_a_release_and_the_tests_share_their_compiles():
     for name, value in (("matrix.target", "linux"), ("matrix.arch", "x86_64"),
                         ("steps.version.outputs.version", "V")):
         shared = shared.replace("${{ %s }}" % name, value)
-    assert shared == key(_build_job()["steps"]).replace("${{ needs.resolve.outputs.browser_version }}", "V")
+    assert shared == key(_build_job()["steps"]).replace(
+        "${{ needs.resolve.outputs.browser_version }}", "V").replace("${{ needs.resolve.outputs.lto }}", "full")
     source = (REPO_ROOT / "ci" / "run_build.py").read_text(encoding="utf-8")
     assert "CCACHE_BASEDIR" in source and "CCACHE_NOHASHDIR" in source
 
 
+def test_only_a_pull_request_builds_with_thin_lto():
+    """What main tests and what a release ships is full LTO, as stock is."""
+    import yaml
+
+    text = (WORKFLOW.parent / "release.yml").read_text(encoding="utf-8")
+    assert "CAMOUCAT_LTO" not in text
+    steps = _jobs()["resolve"]["steps"]
+    kind = next(s for s in steps if s.get("id") == "kind")["run"]
+    assert '= pull_request ]' in kind and kind.count("lto=thin") == 1
+    # Its browser never lands under the key of a full one.
+    assert 'key=$key-thin' in kind
+    thin = [name for name, job in _jobs().items() if (job.get("env") or {}).get("CAMOUCAT_LTO") == "thin"]
+    assert thin == ["warm-thin"]
+    assert "upload-artifact" not in yaml.safe_dump(_jobs()["warm-thin"])
+
+
 def test_the_cached_browser_leaves_out_what_is_fetched_again():
     """The fonts made each entry 1.7 GB, and the repository's cache holds 10."""
-    runs = " ".join(str(s.get("run", "")) for job in ("build", "carry-browser") for s in _jobs()[job]["steps"])
-    packs = [line for line in runs.splitlines() if "camoucat-browser.tar.zst" in line and " -cf " in line or "-chf - bin | zstd -3 -T0 -o camoucat-browser" in line]
-    assert len(packs) == 2
-    assert all("--exclude=bin/fonts --exclude=bin/addons/UBO" in line for line in packs)
+    runs = " ".join(str(s.get("run", "")) for s in _build_job()["steps"])
+    packs = [line for line in runs.splitlines() if "-o camoucat-browser.tar.zst" in line]
+    assert len(packs) == 1
+    assert "--exclude=bin/fonts --exclude=bin/addons/UBO" in packs[0]
     assert "stage-fonts.sh --into restored/bin" in runs
 
 
