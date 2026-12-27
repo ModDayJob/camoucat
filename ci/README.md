@@ -289,8 +289,7 @@ Each tier gates the next, so a lint failure never reaches the build:
 |---|---|---|
 | 0 static | lint, self-tests, settled decisions | seconds |
 | 1 browser | build and five preflights (browser sources changed) or fetch (they did not) | minutes to hours |
-| 2a smoke | patch guards, skiplist audit, build-tester | about 15 min |
-| 2b full | Playwright × 6, native, growth × 7 | about 40 min |
+| 2 tests | patch guards × 8, skiplist audit, build-tester, Playwright × 6, native, growth × 2, all at once | about 12 min |
 | 3 gate | the required check | seconds |
 
 | Mechanism | Effect |
@@ -299,6 +298,8 @@ Each tier gates the next, so a lint failure never reaches the build:
 | **Compiled-input cache** | The build cache is keyed on a hash of the compiled inputs only (`ci/browser_inputs.py`). On a hit the browser is restored and this branch's Juggler JavaScript and other resources, the files Juggler's `moz.build` lists in `FINAL_TARGET_FILES`, are laid over it. Everything else, including any new file type, counts as native and forces a build. |
 | **No partial restore** | That cache has no `restore-keys`: a partial match would hand the tests a browser built from different sources. A self-test checks the key covers every browser-affecting path. |
 | **Warm ccache** | Pushes to `main` that build, and a twice-weekly schedule, keep the ccache from being evicted; pull requests restore it. A carried push builds nothing, so it caches the pull request's browser under the compiled-input key instead. |
+| **One ccache for tests and releases** | A release restores and saves the ccache of each target, and linux x86_64 shares the tests' own. `ci.run_build` sets `CCACHE_BASEDIR` and `CCACHE_NOHASHDIR`, because the source tree is named after the release number: without them a release misses on every file. |
+| **Small cache entries** | GitHub keeps 10 GB for the whole repository and evicts the rest. The cached browser leaves out the fonts and uBlock Origin (0.2 GB, not 1.7), which are staged again on a hit, and preflights on a pull request read their ccache without saving one. |
 | **Carried pushes** | A push to `main` that lands the tree its pull request run tested reuses that run's results ([above](#the-test-pipeline)). |
 | **PGO and LTO** | Every build uses Mozilla's PGO profile for the same Firefox and links libxul with cross-language LTO, as a release does ([`builds-are-optimized-like-stock`](tribal-rules.yml)). ccache caches the compiles, not that link, so a warm build still pays for it. |
 | **Network retries only** | `ci.run_prepare` (`setup-minimal`, `dir`, `mozbootstrap`) retries only failures that read as transient network errors. A failed hunk or compile error fails at once. |
