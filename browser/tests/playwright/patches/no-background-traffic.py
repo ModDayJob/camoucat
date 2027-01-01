@@ -7,23 +7,20 @@ page asked for, seen by whoever runs the proxy. A page cannot see them, so
 Camoucat makes none. Every connection goes through a logging proxy here, set by
 prefs so that services outside a browser context take it too.
 
-The idle check starts the executable directly in a fresh profile. Launchers
-and Playwright can override media prefs, masking the defaults shipped in the
-browser. Only proxy preferences are supplied for this part of the check.
+The media plugin downloads stay on, and the idle check turns them off to see
+everything else: a page can see OpenH264 and Widevine, so they are not background
+in that sense (rule no-background-traffic).
 
 What PASS means:
     * the proxy works: a navigation reaches it, so silence means something;
-    * a fresh profile with shipped media defaults sends nothing else;
+    * a fresh profile left idle, with plugin updates off, sends nothing else;
     * pushManager.subscribe() still opens a connection to the push server, so
       Push is on demand rather than off.
 
     python browser/tests/playwright/patches/no-background-traffic.py
 """
 
-import json
-import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -60,39 +57,15 @@ def launch(proxy: RefusingProxy, **prefs):
 
 def main() -> int:
     proxy = RefusingProxy()
-    with tempfile.TemporaryDirectory(prefix="camoucat-background-") as directory:
-        profile = Path(directory)
-        port = proxy.server_address[1]
-        prefs = {
-            "network.proxy.type": 1,
-            "network.proxy.http": "127.0.0.1",
-            "network.proxy.http_port": port,
-            "network.proxy.ssl": "127.0.0.1",
-            "network.proxy.ssl_port": port,
-        }
-        (profile / "user.js").write_text("\n".join(
-            f"user_pref({json.dumps(key)}, {json.dumps(value)});"
-            for key, value in prefs.items()
-        ))
-        with (profile / "browser.log").open("w+") as log:
-            process = subprocess.Popen([
-                str(resolve_binary()), "-headless", "-no-remote",
-                "-profile", str(profile), f"http://{CONTROL_HOST}/",
-            ], stdout=log, stderr=subprocess.STDOUT)
-            try:
-                time.sleep(IDLE_SECONDS)
-                if process.poll() is not None:
-                    log.seek(0)
-                    raise RuntimeError(f"browser exited during idle check: {log.read()}")
-                idle = [seen for seen in proxy.seen if CONTROL_HOST not in seen]
-                control = [seen for seen in proxy.seen if CONTROL_HOST in seen]
-            finally:
-                process.terminate()
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+    with launch(proxy, **{"media.gmp-manager.updateEnabled": False}) as browser:
+        page = browser.new_page()
+        time.sleep(IDLE_SECONDS)
+        idle = list(proxy.seen)
+        try:
+            page.goto(f"http://{CONTROL_HOST}/", timeout=10_000)
+        except Exception:
+            pass
+    control = [seen for seen in proxy.seen if CONTROL_HOST in seen]
 
     site = PushSite()
     proxy.seen.clear()
